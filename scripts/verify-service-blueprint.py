@@ -40,6 +40,8 @@ Exit: 0 clean, 1 findings, 2 usage.
 
 from __future__ import annotations
 
+from css_property_scan import escaped_property_findings
+
 import argparse
 import html
 import math
@@ -69,7 +71,7 @@ SVG_MARK_TAG_RE = re.compile(
     r"<(?:rect|line|text|tspan|g|path|polygon|polyline|circle|ellipse|use)\b[^>]*>", re.IGNORECASE
 )
 SVG_TOKEN_RE = re.compile(r"""\b(?:class|id)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
-COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+COMMENT_RE = re.compile(r"<!--(?:-?>|.*?--!?>)", re.DOTALL)
 GROUP_OPEN_RE = re.compile(r"<(?:g|svg)\b(?P<attrs>[^>]*?)(?P<selfclose>/?)>", re.IGNORECASE)
 GROUP_CLOSE_RE = re.compile(r"</(?:g|svg)\s*>", re.IGNORECASE)
 STYLE_RE = re.compile(r"<style\b[^>]*>(?P<body>.*?)</style>", re.IGNORECASE | re.DOTALL)
@@ -165,7 +167,7 @@ def blank_comments_outside_strings(css: str) -> str:
 
 def attrs_of(tag_attrs: str) -> dict[str, str]:
     return {
-        m.group("name").lower(): m.group("dq") if m.group("dq") is not None else m.group("sq")
+        m.group("name").lower(): html.unescape(m.group("dq") if m.group("dq") is not None else m.group("sq"))
         for m in ATTR_RE.finditer(tag_attrs)
     }
 
@@ -936,13 +938,7 @@ def check_printed(source: str, cells: list[Cell], errors: list[str]) -> None:
         y = parse_number(attrs.get("y"))
         if x is None or y is None:
             continue
-        body = TAG_RE.sub("", match.group("body"))
-        body = (
-            body.replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&nbsp;", " ")
-        )
+        body = html.unescape(TAG_RE.sub("", match.group("body")))
         texts.append((x, y, re.sub(r"\s+", " ", body).strip()))
 
     for cell in cells:
@@ -958,7 +954,10 @@ def check_printed(source: str, cells: list[Cell], errors: list[str]) -> None:
         # data-name when that cell's own collected parts are concatenated with
         # whitespace removed. Do not strip whitespace across neighbouring cells.
         compact = "".join(re.sub(r"\s+", "", part) for part in collected)
-        if cell.name not in haystack and cell.name not in compact:
+        # Collapse whitespace in the name the same way as the text bodies, so
+        # a non-breaking space on both sides still matches.
+        wanted = re.sub(r"\s+", " ", cell.name).strip()
+        if wanted not in haystack and wanted not in compact:
             errors.append(
                 f"printed: cell {cell.name!r} has no visible text containing its "
                 "data-name"
@@ -968,6 +967,7 @@ def check_printed(source: str, cells: list[Cell], errors: list[str]) -> None:
 def verify_file(path: Path) -> list[str]:
     errors: list[str] = []
     source = path.read_text(encoding="utf-8")
+    errors.extend(escaped_property_findings(source))
     check_transforms(source, errors)
     row_marks: list[RowMark] = []
     headers, cells, visibility = parse_marks(source, errors, row_marks)
