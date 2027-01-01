@@ -312,6 +312,33 @@ def run_cases(h: Harness) -> int:
     except subprocess.TimeoutExpired:
         h.check("20,000 declarations scan within 10 seconds", False,
                 "selector escape scan timed out")
+
+    title = "unfinished input leaves the fade scan quiet within 60 seconds"
+    code = """
+import sys
+sys.path.insert(0, %r)
+verify = __import__('verify-box-plot')
+fade = ('@keyframes vanish{to{opacity:0}}'
+        '[data-role="median"]{animation:vanish 1s forwards}')
+sheet = '<style>' + fade + '%%s</style>'
+for source in (
+        sheet %% ('a{' + 'color:red;' * 20000),
+        sheet %% ('x' * 200000),
+        sheet %% ('x' * 200000 + '{a{b{}}}'),
+        sheet %% ('@keyframes k{to{opacity:0' + ' ' * 200000 + 'x}}'),
+        sheet %% ('a{' + 'opacity:' * 40000 + '}'),
+        sheet %% '' + '<p display=' + ' ' * 200000 + 'x>',
+        sheet %% '' + '<style>' * 40000):
+    document = verify.SelectorDocument(source)
+    faded = verify.plain_fade_test(source, source, document)
+    assert not any(map(faded, document.nodes))
+""" % str(ROOT / "scripts")
+    try:
+        result = subprocess.run([sys.executable, "-c", code],
+                                capture_output=True, text=True, timeout=60)
+        h.check(title, result.returncode == 0, result.stderr.strip())
+    except subprocess.TimeoutExpired:
+        h.check(title, False, "the fade scan timed out")
     for path in SHIPPED:
         h.check("shipped %s exists" % path.name, path.is_file())
         parsed_document = verify.SelectorDocument(verify.blank_comments(path.read_text(encoding="utf-8")))
@@ -395,6 +422,200 @@ def run_cases(h: Harness) -> int:
         ),
         1, "at most one focal",
     )
+
+    # #487: the accent is the same colour whatever notation spells it, so each
+    # of these is the second focal series and must be counted as one.
+    for notation in (
+        "hwb(14 12.5% 25.1%)",
+        "lab(46.9 48.61 47.51)",
+        "lch(46.9 67.97 44.3)",
+        "oklab(0.5544 0.1317 0.0982)",
+        "oklch(0.5544 0.1643 36.7)",
+        "oklch(55.44% 0.1643 36.7)",
+        "oklch(0.5544 0.1643 3.67e1)",
+        "lab(46.9 38.888% 38.008%)",
+        "oklab(0.5544 32.925% 24.55%)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, notation)
+                   .replace(ACCENT_STROKE, notation))
+        h.expect_findings(
+            "a second accent in %s is one finding" % notation,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+            1, "at most one focal",
+        )
+
+    # A colour that is near in notation but not the accent stays unfocal.
+    painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+               .replace(ACCENT_FILL, "oklch(0.6 0.12 200)")
+               .replace(ACCENT_STROKE, "oklch(0.6 0.12 200)"))
+    h.expect_clean(
+        "a series painted outside the accent in oklch is not a focal series",
+        document(
+            series("A", 20, 30, 40, 10, 50, 80, focal=True),
+            painted,
+            series("C", 15, 22, 28, 8, 40, 240),
+            TICKS,
+        ),
+    )
+
+    # A hue this parser cannot read is not the accent, and must not raise.
+    malformed = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                 .replace(ACCENT_FILL, "oklch(0.5544 0.1643 1.2.3)")
+                 .replace(ACCENT_STROKE, "oklch(0.5544 0.1643 1.2.3)"))
+    h.expect_clean(
+        "a malformed hue is not the accent and does not stop the checker",
+        document(
+            series("A", 20, 30, 40, 10, 50, 80, focal=True),
+            malformed,
+            series("C", 15, 22, 28, 8, 40, 240),
+            TICKS,
+        ),
+    )
+
+    # Non-finite hues must be rejected without crashing math.cos/sin.
+    h.check("_angle rejects non-finite 1e400", verify._angle("1e400") is None)
+    h.check("_angle rejects non-finite scaled 1e308turn", verify._angle("1e308turn") is None)
+    for non_finite in (
+        "oklch(0.5544 0.1643 1e400)",
+        "lch(46.9 67.97 1e400)",
+        "oklch(0.5544 0.1643 1e308turn)",
+        "hwb(1e400 12.5% 25.1%)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, non_finite)
+                   .replace(ACCENT_STROKE, non_finite))
+        h.expect_clean(
+            "non-finite hue %s does not crash or count as accent" % non_finite,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+        )
+
+    # Double-% percentage tokens are malformed CSS and must be rejected.
+    h.check("_percent rejects 50%%", verify._percent("50%%", 100) is None)
+    for token in ("0.13_17", "1_0%", "12.", "12.%", "\u0661", "inf", "nan", " 5", ""):
+        h.check(f"_percent rejects {token!r}", verify._percent(token, 100) is None)
+    for token in ("1_0", "12.", "12.deg", "\u0661"):
+        h.check(f"_angle rejects {token!r}", verify._angle(token) is None)
+    for token, wanted in (("+.5", 0.5), ("-1.5e1", -15.0), ("50%", 50.0)):
+        h.check(f"_percent accepts {token!r}", verify._percent(token, 100) == wanted)
+    h.check("oklab() with an underscore number is not a colour",
+            not list(verify.notation_rgbs("oklab(0.5544 0.13_17 0.0982)")))
+    for bad_pct in (
+        "oklch(55.44%% 0.1643 36.7)",
+        "hwb(14 12.5%% 25.1%)",
+        "lab(46.9 38.888%% 38.008%)",
+        "oklab(0.5544 32.925%% 24.55%)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, bad_pct)
+                   .replace(ACCENT_STROKE, bad_pct))
+        h.expect_clean(
+            "malformed double-percent token %s is rejected and not counted as accent" % bad_pct,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+        )
+
+    # Negative chroma in polar CSS Color 4 notations clamps to 0 (gray), not
+    # the opposite hue.
+    for neg_chroma in (
+        "oklch(0.5544 -0.1643 216.7)",
+        "lch(46.9 -67.97 224.3)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, neg_chroma)
+                   .replace(ACCENT_STROKE, neg_chroma))
+        h.expect_clean(
+            "negative chroma %s clamps to gray and is not counted as accent" % neg_chroma,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+        )
+
+    # Extreme finite components must not raise OverflowError when cubed.
+    for huge in (
+        "lab(1e308 0 0)",
+        "lab(50 1e200 0)",
+        "oklab(1e308 0 0)",
+        "oklab(0.5 1e200 0)",
+        "oklch(0.5 1e200 36)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, huge)
+                   .replace(ACCENT_STROKE, huge))
+        h.expect_clean(
+            "extreme finite color %s does not crash the checker" % huge,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+        )
+
+    # CSS Color 4 functions require space-separated components and exactly three
+    # components before any optional `/ <alpha>`; commas and extra tokens are invalid.
+    for valid_alpha in (
+        "oklab(0.5544 0.1317 0.0982 / 0.8)",
+        "oklch(0.5544 0.1643 36.7 / 80%)",
+        "hwb(14 12.5% 25.1% / 0.9)",
+        "oklab(0.5544 0.1317 0.0982 / none)",
+        "oklch(0.5544 0.1643 36.7 / NONE)",
+        "hwb(14 12.5% 25.1% / None)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, valid_alpha)
+                   .replace(ACCENT_STROKE, valid_alpha))
+        h.expect_findings(
+            "space-separated CSS Color 4 notation with valid alpha %s counts as accent" % valid_alpha,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+            1, "at most one focal",
+        )
+    for bad_syntax in (
+        "oklab(0.5544, 0.1317, 0.0982)",
+        "oklch(0.5544, 0.1643, 36.7)",
+        "lab(46.9, 48.61, 47.51)",
+        "lch(46.9, 67.97, 44.3)",
+        "hwb(14, 12.5%, 25.1%)",
+        "oklab(0.5544 0.1317 0.0982 0.5)",
+        "oklab(0.5544 0.1317 0.0982 /)",
+        "oklab(0.5544 0.1317 0.0982 / 0.5 / 0.5)",
+        "oklab(0.5544 0.1317 0.0982 / 0.5 0.5)",
+        "oklab(0.5544 0.1317 0.0982 / bogus)",
+    ):
+        painted = (series("B", 40, 60, 90, 20, 120, 160, focal=True)
+                   .replace(ACCENT_FILL, bad_syntax)
+                   .replace(ACCENT_STROKE, bad_syntax))
+        h.expect_clean(
+            "invalid CSS Color 4 syntax %s is rejected and not counted as accent" % bad_syntax,
+            document(
+                series("A", 20, 30, 40, 10, 50, 80, focal=True),
+                painted,
+                series("C", 15, 22, 28, 8, 40, 240),
+                TICKS,
+            ),
+        )
 
     h.expect_findings(
         "q2 greater than q3 is one finding",
@@ -1592,6 +1813,112 @@ def run_cases(h: Harness) -> int:
         ("a type-only hiding rule no chart element can match", "p{opacity:0}"),
     ):
         h.expect_clean("%s passes" % title, shipped_with(styled(css)))
+
+    # #487 item 3: a fade that ends a bound mark at opacity 0. Only the plain
+    # case is reported; anything a browser would have to resolve stays quiet.
+    vanish = "@keyframes vanish{to{opacity:0}}"
+    medians = '[data-role="median"]'
+    fade = medians + "{animation:vanish 1s forwards}"
+    for title, swaps, count in (
+        ("every median", [styled(vanish + fade)], 5),
+        ("from/to with easing, delay and both",
+         [styled("@keyframes out{from{opacity:1}to{opacity:0}}"
+                 "line{animation:out .5s ease-in 200ms both}")], 5),
+        ("zero written as 0.0", [styled("@keyframes vanish{to{opacity:0.0}}" + fade)], 5),
+        ("zero written as .0", [styled("@keyframes vanish{to{opacity:.0}}" + fade)], 5),
+        ("percentages in both frames",
+         [styled("@keyframes vanish{from{opacity:100%}to{opacity:0%}}" + fade)], 5),
+        ("a selector list", [styled(vanish + medians + ', [data-role="box"]{animation:vanish 1s forwards}')], 5),
+        ("a class on the series group",
+         [styled(vanish + ".gone{animation:vanish 1s forwards}"),
+          (AUTH_G, '<g class="gone" data-name="Auth"')], 1),
+        ("an id on the series group",
+         [styled(vanish + "#auth-series{animation:vanish 1s forwards}"),
+          (AUTH_G, '<g id="auth-series" data-name="Auth"')], 1),
+        ("an inline style on one mark",
+         [styled(vanish), (AUTH_MEDIAN, AUTH_MEDIAN.replace(
+             "<line ", '<line style="animation:vanish 1s forwards" '))], 1),
+    ):
+        h.expect_findings("a plain fade on %s is %d finding(s)" % (title, count),
+                          shipped_with(*swaps), count, "fades to opacity 0")
+    for title, css in (
+        ("a repeating fade under prefers-reduced-motion",
+         vanish + "@media (prefers-reduced-motion:reduce){%s{animation:vanish 1s infinite}}" % medians),
+        ("a fade inside @media", vanish + "@media (max-width:1px){%s}" % fade),
+        ("a fade inside @supports inside @media",
+         vanish + "@media screen{@supports (display:grid){%s}}" % fade),
+        ("a fade cancelled under prefers-reduced-motion",
+         vanish + fade + "@media (prefers-reduced-motion:reduce){%s{animation:none}}" % medians),
+        ("keyframes inside @media", "@media print{%s}" % vanish + fade),
+        ("keyframes redefined later", vanish + fade + "@keyframes vanish{to{opacity:1}}"),
+        ("a fade-in", "@keyframes vanish{from{opacity:0}to{opacity:1}}" + fade),
+        ("a fade to half", "@keyframes vanish{to{opacity:.5}}" + fade),
+        ("a fade to nearly zero", "@keyframes vanish{to{opacity:0.05}}" + fade),
+        ("a fade to a small percentage", "@keyframes vanish{to{opacity:5%}}" + fade),
+        ("a variable opacity", "@keyframes vanish{to{opacity:var(--o)}}" + fade),
+        ("a variable duration", vanish + medians + "{animation:vanish var(--t) forwards}"),
+        ("a fade with no fill mode", vanish + medians + "{animation:vanish 1s}"),
+        ("a repeating fade", vanish + medians + "{animation:vanish 1s infinite}"),
+        ("an alternating fade", vanish + medians + "{animation:vanish 1s 2 alternate forwards}"),
+        ("a reversed fade", vanish + medians + "{animation:vanish 1s reverse forwards}"),
+        ("a paused fade", vanish + medians + "{animation:vanish 1s forwards paused}"),
+        ("a longhand override", vanish + fade + medians + "{animation-fill-mode:none}"),
+        ("an important opacity", vanish + fade + medians + "{opacity:1 !important}"),
+        ("a pseudo-class", vanish + medians + ":hover{animation:vanish 1s forwards}"),
+        ("a combinator", vanish + ".missing line{animation:vanish 1s forwards}"),
+        ("a value in another case", vanish + '[data-name="auth"]{animation:vanish 1s forwards}'),
+        ("a class nothing carries", vanish + ".missing{animation:vanish 1s forwards}"),
+        ("a fade held inside brackets",
+         vanish + medians + "{color:rgb(0,0,0;animation:vanish 1s forwards;)}"),
+        ("a fade swallowed by an open string",
+         vanish + medians + "{content:';animation:vanish 1s forwards}"),
+        ("a fade quoted in a string",
+         vanish + medians + '{content:"a;animation:vanish 1s forwards;b"}'),
+        ("a no-break space in the shorthand", vanish + medians + "{animation:vanish\u00a01s forwards}"),
+        ("a vertical tab in the shorthand", vanish + medians + "{animation:vanish\x0b1s forwards}"),
+        ("a no-break space in a keyframe", "@keyframes vanish{to{\u00a0opacity:0}}" + fade),
+        ("keyframes named auto",
+         "@keyframes auto{to{opacity:0}}" + medians + "{animation:auto 1s forwards}"),
+        ("a string after the shorthand", vanish + medians + '{animation:vanish 1s forwards "x"}'),
+        ("a string in a keyframe", '@keyframes vanish{to{opacity:0 "x"}}' + fade),
+        ("brackets opened inside a string",
+         vanish + 'h1{color:(")"";}\n' + fade),
+        ("a linked sheet's import", "@import url(x.css);" + vanish + fade),
+    ):
+        h.expect_clean("%s stays quiet" % title, shipped_with(styled(css)))
+    h.expect_clean(
+        'a fade in a <style media="print"> block stays quiet',
+        shipped_with(("  </style>", '  </style>\n  <style media="print">%s</style>' % (vanish + fade))),
+    )
+    faded = styled(vanish + fade)
+    cancel = medians + "{animation:none !important}"
+    for title, swaps in (
+        ("a second sheet with a title",
+         [("  </style>", '  </style>\n  <style title="a">h1{color:red}</style>\n'
+                         '  <style title="b">%s</style>' % (vanish + fade))]),
+        ('an override closed by "</style >"',
+         [faded, ("  </style>", "  </style>\n  <style>%s</style >" % cancel)]),
+        ("an override between <!-- and -->", [styled(vanish + fade + "\n<!-- %s -->" % cancel)]),
+        ("a sheet shown as text",
+         [("  </style>", "  </style>\n  <textarea><style>%s</style></textarea>" % (vanish + fade))]),
+        ("a no-break space in a class",
+         [styled(vanish + ".gone{animation:vanish 1s forwards}"),
+          (AUTH_G, '<g class="a\u00a0gone" data-name="Auth"')]),
+        ("a faded group with no box",
+         [styled(vanish + ".gone{animation:vanish 1s forwards}"),
+          (AUTH_G, '<g class="gone" display="contents" data-name="Auth"')]),
+        ("a file with a script", [faded, ("  </style>", "  </style>\n  <script></script>")]),
+    ):
+        h.expect_clean("%s stays quiet" % title, shipped_with(*swaps))
+    h.expect_findings(
+        "a linked stylesheet is the only finding, not the fade it might cancel",
+        shipped_with(faded, ("  </style>", '  </style>\n  <link rel="stylesheet" href="motion.css">')),
+        1, "a stylesheet link other than the font link",
+    )
+    h.expect_clean(
+        "a commented-out fade stays quiet",
+        shipped_with(("  </style>", "  </style>\n  <!-- <style>%s</style> -->" % (vanish + fade))),
+    )
 
     for bogus in ("</ g>", "</>"):
         h.expect_findings(

@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -365,8 +368,90 @@ def main() -> int:
     )
     check_fail(
         "arbitrary script",
-        static.replace("</body>", "<script>alert(1)</script></body>", 1),
+        static.replace("</body>", "<script></script></body>", 1),
         "canonical data-diagram-controls attribute",
+    )
+    # Namespace-prefixed active elements and attributes are treated like their
+    # unprefixed forms, while harmless namespaced editor metadata stays allowed.
+    for label, markup, needle in (
+        (
+            "prefixed script element",
+            '<g xmlns:x="http://www.w3.org/2000/svg"><x:script></x:script></g>',
+            "not allowed",
+        ),
+        (
+            "self-closing prefixed script element",
+            '<g xmlns:svg="http://www.w3.org/2000/svg"><svg:script/></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed iframe element",
+            '<g xmlns:h="http://www.w3.org/1999/xhtml"><h:iframe></h:iframe></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed object element",
+            '<g xmlns:h="http://www.w3.org/1999/xhtml"><h:object></h:object></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed embed element",
+            '<g xmlns:h="http://www.w3.org/1999/xhtml"><h:embed/></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed base element",
+            '<g xmlns:h="http://www.w3.org/1999/xhtml"><h:base href="/"/></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed handler element",
+            '<g xmlns:svg="http://www.w3.org/2000/svg"><svg:handler></svg:handler></g>',
+            "not allowed",
+        ),
+        (
+            "prefixed style with CSS @import",
+            '<g xmlns:svg="http://www.w3.org/2000/svg"><svg:style>@import "https://example.invalid/a.css";</svg:style></g>',
+            "CSS @import",
+        ),
+        (
+            "prefixed executable attribute",
+            '<g xmlns:ev="http://www.w3.org/2001/xml-events"><rect ev:onload="" width="1" height="1"/></g>',
+            "executable attribute",
+        ),
+        (
+            "prefixed executable href",
+            '<g xmlns:x="http://www.w3.org/1999/xlink"><a x:href="javascript:void(0)"></a></g>',
+            "executable URL",
+        ),
+        ("animated href", '<a href="#ok"><set attributeName="href" to="#other"/></a>', "animates the href"),
+        (
+            "animated xlink:href",
+            '<a href="#ok"><animate attributeName="xlink:href" values="#a;#b"/></a>',
+            "animates the xlink:href",
+        ),
+        (
+            "prefixed remote href",
+            '<g xmlns:x="http://www.w3.org/1999/xlink"><image x:href="https://example.invalid/a.png" width="1" height="1"/></g>',
+            "remote reference",
+        ),
+    ):
+        check_fail(label, static.replace("</svg>", markup + "</svg>", 1), needle)
+
+    editor_metadata = (
+        '<metadata><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+        'xmlns:cc="http://creativecommons.org/ns#" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        '<cc:Work rdf:about=""><dc:format>image/svg+xml</dc:format>'
+        '<dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>'
+        '<dc:title/></cc:Work></rdf:RDF></metadata>'
+        '<sodipodi:namedview xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd" '
+        'xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" inkscape:zoom="1" inkscape:cx="12"/>'
+        '<use xmlns:xlink="http://www.w3.org/1999/xlink" xlink:href="#ok"/>'
+        '<circle r="1"><animate attributeName="r" values="1;2"/></circle>'
+    )
+    check_source_pass(
+        "harmless namespaced editor metadata",
+        static.replace("</svg>", editor_metadata + "</svg>", 1),
     )
     check_fail(
         "missing svg role",
@@ -856,6 +941,44 @@ def main() -> int:
         failures.append(f"offline: a system-font file should pass, got {errors}")
     else:
         print("OK: offline mode passes a file without the font link")
+
+    # CSS that never closes must not stall the checker, and a real url() before it
+    # is still caught. Nothing may follow the payload: a later ")" would end the scan.
+    started = time.monotonic()
+    for css in ("/* url(" + " " * 8_000 + " */", "url(" * 60_000):
+        errors = []
+        document = f"<style>.x{{fill:url( 'https://cdn.example/a.svg' )}}{css}</style>"
+        module.check_css_references(module.parsed_document(document), errors)
+        if errors != ["non-fragment CSS url() is not allowed"]:
+            failures.append(f"a remote url() before {css[:12]!r}... was misread: {errors}")
+    if module.unstatic_css_subjects("<style>.x{display:none}" + "a" * 100_000 + "</style>") != [("", {"x"}, set(), set())]:
+        failures.append("a rule before trailing CSS text was misread")
+    if time.monotonic() - started > 5.0:
+        failures.append("unclosed CSS stalled the checker")
+    else:
+        print("OK: unclosed CSS is checked without rescanning")
+
+    # A legacy Windows codepage cannot encode every path or label (#634). Run as
+    # a subprocess: only the command line writes to the console's own encoding.
+    with tempfile.TemporaryDirectory() as scratch:
+        valid = Path(scratch) / "\u56fe.html"
+        valid.write_text(static, encoding="utf-8")
+        broken = Path(scratch) / "broken.html"
+        broken.write_text(static.replace("</html>", '<img src="//cdn.example/\u56fe.png"></html>'), encoding="utf-8")
+        for label, candidate, code, expected in (
+            ("a non-ASCII path", valid, 0, "\\u56fe.html"),
+            ("a non-ASCII finding", broken, 1, "\\u56fe.png"),
+        ):
+            result = subprocess.run(
+                [sys.executable, str(SELF_CHECK), str(candidate)],
+                cwd=ROOT, capture_output=True, check=False,
+                env={**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"},
+            )
+            output = (result.stdout + result.stderr).decode("cp1252", errors="replace")
+            if result.returncode != code or "Traceback" in output or expected not in output:
+                failures.append(f"cp1252 console did not get {label}: {result.returncode} {output}")
+            else:
+                print(f"OK: cp1252 console prints {label} as an escape")
 
     if failures:
         for failure in failures:
