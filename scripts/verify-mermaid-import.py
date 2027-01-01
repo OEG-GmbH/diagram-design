@@ -1194,6 +1194,28 @@ def check_adversarial(tmp: Path) -> None:
     ok("adversarial labels stay inert; nesting, chains, fan-out, discards work")
 
 
+def check_long_dash_runs_stay_fast(tmp: Path) -> None:
+    """Every link used to rescan the long operator before it."""
+    statement = "A" + "-" * 2700 + "B" + " o--l--o C" * 139
+    source = tmp / "dash-run.mmd"
+    source.write_text("flowchart LR\n" + (statement + "\n") * 3, encoding="utf-8")
+    started = time.monotonic()
+    edges = json.loads(run_extract([str(source), "--json"]))["diagrams"][0]["edges"]
+    if time.monotonic() - started > 5.0:
+        fail("a long dash run before labeled links stalled the import")
+    if len(edges) != 420:
+        fail(f"long dash run changed the edge count: {len(edges)}")
+    # Time clean_label alone: interpreter startup and parsing vary too much by runner.
+    lt_run = "<" * 160_000
+    lt_started = time.monotonic()
+    lt_label = load_extractor_module().clean_label("<b>ok</b>" + lt_run)
+    if time.monotonic() - lt_started > 2.0:
+        fail("unterminated '<' runs in labels stalled Mermaid import")
+    if lt_label != "ok" + lt_run:
+        fail("unterminated '<' run altered the cleaned Mermaid label")
+    ok("long dash runs and unterminated angle brackets import without rescanning")
+
+
 def check_sequence_highlight_nesting_regression(tmp: Path) -> None:
     cases = [
         ("named-color-highlight", "rect lightblue\nA->>B: highlighted\nend", [], ["highlighted"]),
@@ -1645,6 +1667,9 @@ def check_quadrant_chart(tmp: Path) -> None:
     non_numeric = tmp / "non-numeric.mmd"
     non_numeric.write_text("quadrantChart\nBad: [abc, 0.2]\n", encoding="utf-8")
     expect_error([str(non_numeric)], "non-numeric point coordinate at line 2")
+    for raw in ("0.1_5", "\uff10.\uff11"):
+        non_numeric.write_text(f"quadrantChart\nBad: [{raw}, 0.2]\n", encoding="utf-8")
+        expect_error([str(non_numeric)], "non-numeric point coordinate at line 2")
     non_numeric.write_text("quadrantChart\nBad: [0.2]\n", encoding="utf-8")
     expect_error([str(non_numeric)], "non-numeric point coordinate at line 2")
 
@@ -1770,6 +1795,67 @@ def check_quadrant_chart(tmp: Path) -> None:
         fail(f"multiline accDescr dropped or swallowed points: {described_points!r}")
     if described_diagram["title"] != "Kept":
         fail(f"title around a multiline accDescr was lost: {described_diagram['title']!r}")
+
+    keyword_title_point = tmp / "quadrant-keyword-title-point.mmd"
+    keyword_title_point.write_text(
+        "quadrantChart\n"
+        "title Kept\n"
+        "Title of X: [0.1, 0.2]\n"
+        "AccTitle of Y: [0.2, 0.3]\n"
+        "Campaign A: [0.4, 0.5]\n",
+        encoding="utf-8",
+    )
+    kt_diagram = json.loads(run_extract([str(keyword_title_point), "--json"]))["diagrams"][0]
+    if kt_diagram["title"] != "Kept":
+        fail(f"keyword-shaped point overwrote chart title: {kt_diagram['title']!r}")
+    if [item["label"] for item in kt_diagram["points"]] != [
+        "Title of X",
+        "AccTitle of Y",
+        "Campaign A",
+    ]:
+        fail(f"keyword-shaped points were lost: {kt_diagram['points']!r}")
+
+    dup_title_point = tmp / "quadrant-dup-title-point.mmd"
+    dup_title_point.write_text(
+        "quadrantChart\n"
+        "title Kept\n"
+        "title A: [0.2, 0.3]\n"
+        "title A: [0.4, 0.5]\n",
+        encoding="utf-8",
+    )
+    expect_error([str(dup_title_point)], "duplicate point label at line 4")
+
+    over_limit_title_point = tmp / "quadrant-limit-title-point.mmd"
+    over_limit_title_point.write_text(
+        "quadrantChart\n"
+        + "\n".join(f"P{index}: [0.1, 0.2]" for index in range(extractor.MAX_POINTS))
+        + "\ntitle Overflow:::hot: [0.3, 0.4]\n",
+        encoding="utf-8",
+    )
+    expect_error(
+        [str(over_limit_title_point)], f"point limit exceeded (max {extractor.MAX_POINTS})"
+    )
+
+    axis_quadrant_brackets = tmp / "quadrant-axis-brackets.mmd"
+    axis_quadrant_brackets.write_text(
+        "quadrantChart\n"
+        "x-axis Range: [0.1, 0.2] --> High\n"
+        "y-axis Low --> Band: [0.3, 0.8]\n"
+        "quadrant-1 Target: [0.5, 0.5]\n"
+        "quadrant-4 Floor: [0.0, 1.0]\n"
+        '"x-axis": [0.2, 0.4]\n'
+        "Item: [0.6, 0.7]\n",
+        encoding="utf-8",
+    )
+    aq_diagram = json.loads(run_extract([str(axis_quadrant_brackets), "--json"]))["diagrams"][0]
+    if aq_diagram["x_axis"] != {"low": "Range: [0.1, 0.2]", "high": "High"}:
+        fail(f"x-axis with bracketed pair was lost or misread as a point: {aq_diagram['x_axis']!r}")
+    if aq_diagram["y_axis"] != {"low": "Low", "high": "Band: [0.3, 0.8]"}:
+        fail(f"y-axis with bracketed pair was lost or misread as a point: {aq_diagram['y_axis']!r}")
+    if aq_diagram["quadrants"].get("1") != "Target: [0.5, 0.5]" or aq_diagram["quadrants"].get("4") != "Floor: [0.0, 1.0]":
+        fail(f"quadrant label with bracketed pair was lost: {aq_diagram['quadrants']!r}")
+    if [item["label"] for item in aq_diagram["points"]] != ["x-axis", "Item"]:
+        fail(f"axis/quadrant statements leaked into points: {aq_diagram['points']!r}")
 
     ok("quadrantChart parses, refuses named failures, and keeps docs in sync")
 
@@ -4359,6 +4445,7 @@ def main() -> int:
         check_sequence_digest_regions(tmp)
         check_sequence_autonumber(tmp)
         check_adversarial(tmp)
+        check_long_dash_runs_stay_fast(tmp)
         check_errors_and_limits(tmp)
         check_quadrant_chart(tmp)
         check_class_diagram(tmp)

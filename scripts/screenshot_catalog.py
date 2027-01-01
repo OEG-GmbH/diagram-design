@@ -16,16 +16,12 @@ MANIFEST = SCREENSHOT_DIR / "manifest.json"
 
 
 def canonical_slugs() -> list[str]:
-    """Return the visual-type order declared by SKILL.md's selection table."""
+    """Return the visual-type order declared by the selection table."""
 
-    markdown = SKILL.read_text(encoding="utf-8")
-    start = markdown.find("### Visual-type guide")
-    end = markdown.find("Rules of thumb", start)
-    if start < 0 or end < 0:
-        raise ValueError("SKILL.md visual-type guide is missing")
+    markdown = (SKILL.parent / "references/visual-type-guide.md").read_text(encoding="utf-8")
     return re.findall(
-        r"^\|[^\n]*\]\(references/type-([a-z0-9-]+)\.md\)\s*\|$",
-        markdown[start:end],
+        r"^\|[^\n]*\]\(type-([a-z0-9-]+)\.md\)\s*\|$",
+        markdown,
         re.MULTILINE,
     )
 
@@ -64,6 +60,10 @@ def sha256_text(path: Path) -> str:
 def png_dimensions(path: Path) -> tuple[int, int]:
     with path.open("rb") as handle:
         header = handle.read(24)
-    if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+    if (
+        len(header) != 24
+        or header[:8] != b"\x89PNG\r\n\x1a\n"
+        or header[8:16] != b"\x00\x00\x00\rIHDR"
+    ):
         raise ValueError(f"not a PNG: {path}")
     return struct.unpack(">II", header[16:24])

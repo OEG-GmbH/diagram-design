@@ -48,7 +48,8 @@ Ten invariants:
    path, and on any group, the <svg> or page element around the series,
    since paint inherits. Hex may carry alpha; rgb() counts as rgba();
    hsl()/hsla() is converted and held to the accent within whole-number
-   rounding; var() resolves through every custom property the document
+   rounding; hwb(), lab(), lch(), oklab() and oklch() are converted to
+   sRGB the same way; var() resolves through every custom property the document
    declares, unscoped; CSS `color` combined with `currentColor` in fill or
    stroke (including across `<g>`, `<a>`, `<switch>`, `<svg>` and page
    ancestors) counts too. A rule counts on an element its selector matches:
@@ -82,7 +83,9 @@ Ten invariants:
    bound box, median, whisker or cap whose own stated paint draws it nothing:
    a colour of `none`, or a stroke-width, stroke-opacity or fill-opacity of 0,
    leaves coordinates for a mark no reader sees. A channel the mark does not
-   state may be inherited, so it counts as drawn.
+   state may be inherited, so it counts as drawn. A plain, unconditional CSS
+   fade that ends a mark at opacity 0 is refused too, in a file with no other
+   animation or script; see plain_fade_test().
 
 10. FAIL CLOSED - a file that presents as a box plot but yields fewer than
    three series on three distinct medians is a finding, never a pass. Three
@@ -111,6 +114,7 @@ import html
 import math
 import re
 import sys
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 from html_comments import TokenizerComments
@@ -794,6 +798,178 @@ NEGATION_RE = re.compile(r":not\([^()]*\)", re.IGNORECASE)
 FUNCTIONAL_PSEUDO_RE = re.compile(r":[\w-]+\(")
 
 
+# CSS Color 4 cost the checker every notation a author may reach for once the
+# hex, rgb() and hsl() forms were covered. hwb(), lab(), lch(), oklab() and
+# oklch() are converted to sRGB and held to the accent within the same
+# tolerance; named colours are not converted, because neither accent equals a
+# named colour closely enough to matter.
+COLOR_FN_RE = re.compile(r"(?<![\w-])(hwb|lab|lch|oklab|oklch)\(([^()]*)\)", re.IGNORECASE)
+LAB_EPSILON = 216 / 24389
+LAB_KAPPA = 24389 / 27
+
+
+def _colour_tokens(body: str) -> list:
+    """Space-separated components for CSS Color 4 functions (no commas).
+    Requires exactly three components before any optional `/ <alpha>`."""
+    if "," in body:
+        return []
+    slash_parts = body.split("/")
+    if len(slash_parts) > 2:
+        return []
+    components = [t for t in re.split(r"[ \t\r\n\f]+", slash_parts[0].strip(" \t\r\n\f")) if t]
+    if len(components) != 3:
+        return []
+    if len(slash_parts) == 2:
+        alpha_tokens = [t for t in re.split(r"[ \t\r\n\f]+", slash_parts[1].strip(" \t\r\n\f")) if t]
+        if len(alpha_tokens) != 1 or (
+            alpha_tokens[0].lower() != "none" and _percent(alpha_tokens[0], 1) is None
+        ):
+            return []
+    return components
+
+
+# CSS <number>. float() also takes spellings browsers reject, such as 0.13_17 and "12.".
+CSS_NUMBER = r"[-+]?(?:[0-9]*\.)?[0-9]+(?:[eE][-+]?[0-9]+)?"
+
+
+def _percent(token: str, full: float):
+    """A CSS component where 100% means `full`; a bare number is already in the
+    function's own range (Lab lightness 0-100, OKLab lightness 0-1). Returns None
+    for malformed or non-finite tokens (including multiple `%` signs)."""
+    is_pct = token.endswith("%")
+    raw = token[:-1] if is_pct else token
+    if not re.fullmatch(CSS_NUMBER, raw):
+        return None
+    value = float(raw)
+    result = value / 100 * full if is_pct else value
+    return result if math.isfinite(result) else None
+
+
+def _angle(token: str):
+    """A CSS angle in degrees, or None when the token is not a finite angle.
+    Exponent notation counts (`3.67e1`); malformed or non-finite values return None."""
+    match = re.fullmatch(
+        rf"({CSS_NUMBER})(deg|grad|rad|turn)?", token, re.IGNORECASE)
+    if not match:
+        return None
+    value = float(match.group(1))
+    if not math.isfinite(value):
+        return None
+    degrees = value * HUE_DEGREES[(match.group(2) or "deg").lower()]
+    return degrees if math.isfinite(degrees) else None
+
+
+def _clip_gamma(value: float) -> float:
+    value = max(0.0, min(1.0, value))
+    return 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
+
+
+def hwb_rgb(hue: float, white: float, black: float):
+    white, black = max(0.0, white) / 100, max(0.0, black) / 100
+    total = white + black
+    if not math.isfinite(total):
+        return None
+    if total >= 1:
+        grey = white / total
+        return [255 * grey] * 3
+    pure = colorsys.hls_to_rgb(hue / 360 % 1, 0.5, 1.0)
+    return [255 * (channel * (1 - total) + white) for channel in pure]
+
+
+def lab_rgb(light: float, a: float, b: float):
+    """CIE Lab (D50) to sRGB, as CSS Color 4 defines it. Returns None on overflow."""
+    light = max(0.0, min(100.0, light))
+    fy = (light + 16) / 116
+    fx, fz = fy + a / 500, fy - b / 200
+
+    def inverse(t: float) -> float:
+        cube = t ** 3
+        return cube if cube > LAB_EPSILON else (116 * t - 16) / LAB_KAPPA
+
+    try:
+        x, y, z = 0.96422 * inverse(fx), inverse(fy), 0.82521 * inverse(fz)
+        # Bradford adaptation D50 -> D65.
+        xd = 0.9555766 * x - 0.0230393 * y + 0.0631636 * z
+        yd = -0.0282895 * x + 1.0099416 * y + 0.0210077 * z
+        zd = 0.0122982 * x - 0.0204830 * y + 1.3299098 * z
+        channels = (
+            3.2404542 * xd - 1.5371385 * yd - 0.4985314 * zd,
+            -0.9692660 * xd + 1.8760108 * yd + 0.0415560 * zd,
+            0.0556434 * xd - 0.2040259 * yd + 1.0572252 * zd,
+        )
+    except OverflowError:
+        return None
+    if not all(math.isfinite(channel) for channel in channels):
+        return None
+    return [255 * _clip_gamma(channel) for channel in channels]
+
+
+def oklab_rgb(light: float, a: float, b: float):
+    """OKLab to sRGB, as CSS Color 4 defines it. Returns None on overflow."""
+    light = max(0.0, min(1.0, light))
+    try:
+        long = (light + 0.3963377774 * a + 0.2158037573 * b) ** 3
+        medium = (light - 0.1055613458 * a - 0.0638541728 * b) ** 3
+        short = (light - 0.0894841775 * a - 1.2914855480 * b) ** 3
+        channels = (
+            4.0767416621 * long - 3.3077115913 * medium + 0.2309699292 * short,
+            -1.2684380046 * long + 2.6097574011 * medium - 0.3413193965 * short,
+            -0.0041960863 * long - 0.7034186147 * medium + 1.7076147010 * short,
+        )
+    except OverflowError:
+        return None
+    if not all(math.isfinite(channel) for channel in channels):
+        return None
+    return [255 * _clip_gamma(channel) for channel in channels]
+
+
+def notation_rgbs(value: str):
+    """Every colour in a value written as hwb(), lab(), lch(), oklab() or oklch()."""
+    for found in COLOR_FN_RE.finditer(value):
+        kind = found.group(1).lower()
+        parts = _colour_tokens(found.group(2))
+        if len(parts) != 3:
+            continue
+        if kind == "hwb":
+            hue = _angle(parts[0])
+            white = _percent(parts[1], 100)
+            black = _percent(parts[2], 100)
+            if hue is None or white is None or black is None:
+                continue
+            rgb = hwb_rgb(hue, white, black)
+            if rgb is not None:
+                yield rgb
+            continue
+        if kind in ("lab", "lch", "oklab", "oklch"):
+            polar = kind.endswith("ch")
+            space = kind[:2] if kind.startswith("ok") else "lab"
+            light = _percent(parts[0], 1 if space == "ok" else 100)
+            if light is None:
+                continue
+            channel_full = 0.4 if space == "ok" else 125
+            if polar:
+                chroma = _percent(parts[1], 0.4 if space == "ok" else 150)
+                hue = _angle(parts[2])
+                if chroma is None or hue is None:
+                    continue
+                chroma = max(0.0, chroma)
+                rad = math.radians(hue)
+                a, b = chroma * math.cos(rad), chroma * math.sin(rad)
+            else:
+                # CSS Color 4: 100% of a or b is 125 in Lab and 0.4 in OKLab.
+                a, b = _percent(parts[1], channel_full), _percent(parts[2], channel_full)
+                if a is None or b is None:
+                    continue
+            rgb = oklab_rgb(light, a, b) if space == "ok" else lab_rgb(light, a, b)
+            if rgb is not None:
+                yield rgb
+
+
+def near_accent(rgb: list) -> bool:
+    return any(max(abs(a - b) for a, b in zip(rgb, accent)) <= HSL_TOLERANCE
+               for accent in ACCENT_RGBS)
+
+
 def literal_accent(value: str) -> bool:
     """Does this paint spell the accent as hex, rgb() or hsl()?"""
     if ACCENT_RE.search(value):
@@ -805,10 +981,9 @@ def literal_accent(value: str) -> bool:
         hue *= HUE_DEGREES[(found.group(2) or "deg").lower()]
         rgb = [255 * part for part in colorsys.hls_to_rgb(
             hue / 360 % 1, min(light, 100) / 100, min(sat, 100) / 100)]
-        if any(max(abs(a - b) for a, b in zip(rgb, accent)) <= HSL_TOLERANCE
-               for accent in ACCENT_RGBS):
+        if near_accent(rgb):
             return True
-    return False
+    return any(near_accent(rgb) for rgb in notation_rgbs(value))
 
 
 CDATA_RE = re.compile(r"<!\[CDATA\[(.*?)(?:\]\]>|\Z)", re.DOTALL)
@@ -1106,6 +1281,139 @@ def declares_hidden(css: str, opacities) -> bool:
             if value is not None and value <= 0:
                 return True
     return False
+
+
+# A CSS fade can end a bound mark at opacity 0 (#487). Only the plain case is
+# read: every animation declaration in the file is a FADE_RE shorthand naming a
+# fade to 0, in an inline style or a top-level rule. Whichever of those wins, the
+# mark ends at 0, so no cascade, variable or condition is resolved. Anything
+# else, including markup or CSS this cannot read exactly, keeps the check quiet.
+# `animation: <name> <duration> [easing] [delay] forwards|both`, in that order.
+FADE_RE = re.compile(
+    r"\s*animation\s*:\s*([A-Za-z_][\w-]*)\s+(?:\d*\.)?\d+m?s"
+    r"(?:\s+(?:linear|ease|ease-in|ease-out|ease-in-out))?"
+    r"(?:\s+(?:\d*\.)?\d+m?s)?\s+(?:forwards|both)\s*", re.IGNORECASE)
+# Zero opacity is also spelled 0.0, .0 or 0%.
+FADE_FRAMES_RE = re.compile(
+    r"\s*(?:(?:from|0%)\s*\{\s*opacity\s*:\s*[\d.]+%?\s*(?:;\s*)?\}\s*)?"
+    r"(?:to|100%)\s*\{\s*opacity\s*:\s*(?:0+(?:\.0+)?|\.0+)%?\s*(?:;\s*)?\}\s*")
+# Words the shorthand reads as a setting, so never a keyframes name.
+ANIMATION_WORDS = set(
+    "none auto default initial inherit unset revert revert-layer revert-rule linear "
+    "ease ease-in ease-out ease-in-out step-start step-end infinite normal reverse "
+    "alternate alternate-reverse forwards backwards both running paused".split())
+ANIMATION_RE = re.compile(r"(?<![\w-])(?:-\w+-)?animation(?:-[a-z-]+)?\s*:", re.IGNORECASE)
+KEYFRAMES_RE = re.compile(r"@(?:-\w+-)?keyframes\s+([^\s{]+)", re.IGNORECASE)
+# One type, .class, #id or [data-name="value"], compared as text with an element.
+FADE_SELECTOR_RE = re.compile(r"""[.#]?[A-Za-z][\w-]*|\[data-[a-z0-9-]+="[^"]*"\]""")
+# Strings go first, then brackets. Closed ones holding no `;` or brace swallow nothing.
+QUOTED_RE = re.compile(r""""[^"\n{};]*"|'[^'\n{};]*'""")
+BRACKETED_RE = re.compile(r"""\([^()\[\]{};"']*\)|\[[^()\[\]{};"']*\]""")
+# Markup that runs code or another animation, shows a sheet as text, conditions a
+# sheet, or gives an element no box for opacity to apply to.
+FADE_DOUBT_RE = re.compile(
+    r"<(?:script|template|noscript|textarea|xmp|iframe|noembed|noframes|plaintext"
+    r"|set|animate\w*)\b|</?style(?!>)"
+    r"""|\son[a-z]+\s*=|\bdisplay\s*=\s*(?:["']\s*)?contents""", re.IGNORECASE)
+# CSS a text match would misread, or that outranks or voids an animation.
+CSS_DOUBT_RE = re.compile(
+    r"[^\t\n\f\r -~]|[\\&!]"
+    r"|(?i:@import|@namespace|\bcontents\b|(?<![\w-])all\s*:)")
+
+
+def css_blocks(css: str):
+    """(prelude, body) of each top-level block, or None unless the sheet is all
+    such blocks, nested at most once (@keyframes, @media). One pass: a regex
+    rescans an unfinished sheet from every position."""
+    blocks, depth, opened, end = [], 0, 0, 0
+    for brace in re.finditer(r"[{}]", css):
+        if brace[0] == "{":
+            if depth == 0:
+                opened = brace.start()
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                blocks.append((css[end:opened], css[opened + 1:brace.start()]))
+                end = brace.end()
+        if not 0 <= depth <= 2:
+            return None
+    return None if depth or css[end:].strip() else blocks
+
+
+def has_loose_delimiter(css: str) -> bool:
+    """True if a bracket or quote is left open, or hides a `;` or a brace."""
+    for span in (QUOTED_RE, BRACKETED_RE, BRACKETED_RE, BRACKETED_RE):
+        css = span.sub("", css)
+    return any(char in css for char in "()[]\"'")
+
+
+def plain_fade_test(raw: str, source: str, document):
+    """A test by source offset: does a plain fade end this SVG element at opacity 0?"""
+    def quiet(_at):
+        return False
+
+    lowered = raw.lower()
+    # STYLE_RE rescans from every unclosed <style>, so such a file stays unread.
+    if not ANIMATION_RE.search(source) or lowered.count("<style") != lowered.count("</style>"):
+        return quiet
+    styles = list(STYLE_RE.finditer(source))
+    tags = {m.start(): (m.group("tag").lower(), attrs_of(m.group("attrs")))
+            for m in OPEN_TAG_RE.finditer(source)}
+    # Strings stay: blanking them would make an invalid declaration read as a fade.
+    sheets = [blank_comments_outside_strings(m.group("body")) for m in styles]
+    blocks = [css_blocks(css) for css in sheets]
+    inline = {at: blank_comments_outside_strings(attrs.get("style", ""))
+              for at, (_tag, attrs) in tags.items()}
+    texts = sheets + list(inline.values())
+    if (FADE_DOUBT_RE.search(source)
+            # `<!--` hides nothing from CSS, but blank_comments() blanks what follows it.
+            or any("<!--" in m.group("body") for m in STYLE_RE.finditer(raw))
+            or any(m.start() not in document.nodes for m in styles)
+            # A linked sheet this cannot read, which could cancel the fade.
+            or any(tag == "link" and "stylesheet" in attrs.get("rel", "").casefold().split()
+                   and not font_stylesheet(attrs.get("href", "").strip())
+                   for tag, attrs in tags.values())
+            or any(CSS_DOUBT_RE.search(css) or has_loose_delimiter(css) for css in texts)
+            or any("{" in css or "}" in css for css in inline.values())
+            or None in blocks):
+        return quiet
+    rules = [(prelude.strip(), body) for found in blocks for prelude, body in found]
+    defined = Counter(name.strip("\"'") for css in sheets for name in KEYFRAMES_RE.findall(css))
+    fades = set()
+    for prelude, body in rules:
+        named = re.fullmatch(r"@keyframes\s+([A-Za-z_][\w-]*)", prelude)
+        if (named and defined[named[1]] == 1 and named[1].lower() not in ANIMATION_WORDS
+                and FADE_FRAMES_RE.fullmatch(body)):
+            fades.add(named[1])
+
+    def fades_in(declarations):
+        matches = map(FADE_RE.fullmatch, declarations.split(";"))
+        return sum(bool(match) and match[1] in fades for match in matches)
+
+    selectors, read = set(), sum(map(fades_in, inline.values()))
+    for prelude, body in rules:
+        parts = [part.strip() for part in prelude.split(",")]
+        found = fades_in(body)
+        if found and "{" not in body and all(map(FADE_SELECTOR_RE.fullmatch, parts)):
+            read += found
+            selectors.update(parts)
+    if read != sum(len(ANIMATION_RE.findall(css)) for css in texts):
+        return quiet
+
+    def faded(at):
+        while at in document.svg_scope:
+            attrs = tags.get(at, ("", {}))[1]
+            names = {document.nodes[at][0], "#" + attrs.get("id", "")}
+            # HTML splits classes on ASCII whitespace only, unlike str.split().
+            names.update("." + name for name in re.split(r"[\t\n\f\r ]+", attrs.get("class", "")))
+            names.update('[%s="%s"]' % item for item in attrs.items())
+            if names & selectors or ANIMATION_RE.search(inline.get(at, "")):
+                return True
+            at = document.nodes[at][2]
+        return False
+
+    return faded
 
 
 VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
@@ -1456,7 +1764,7 @@ def view_x_span(source: str) -> tuple:
     return 0.0, 1000.0
 
 
-def parse_series(source: str, findings: list, name: str) -> list:
+def parse_series(source: str, findings: list, name: str, raw: str) -> list:
     document = SelectorDocument(source)
     accent_vars = accent_properties(source, document)
     cc_vars = currentcolor_properties(source, document)
@@ -1466,6 +1774,7 @@ def parse_series(source: str, findings: list, name: str) -> list:
     groups = groups_of(source)
     containers = svg_containers_of(source)
     paint_rules = selector_paints(source, document)
+    faded = plain_fade_test(raw, source, document)
     # fail closed: no cascade, so a later rule that restores visibility does not clear a hide
     hide_rules = selector_rules(source, lambda css: declares_hidden(css, ("opacity",)), document)
     label_hide_rules = selector_rules(
@@ -1702,6 +2011,16 @@ def parse_series(source: str, findings: list, name: str) -> list:
                     "checker reads a mark that is never drawn"
                     % (name, line_of(source, body_at + mark.start()),
                        attrs["data-name"], mark.group("tag").lower())
+                )
+            elif drawn and (mattrs.get("data-role") in MARK_ROLES
+                            or "data-outlier" in mattrs) and faded(at):
+                drawn = False
+                findings.append(
+                    "%s:%d: series %r has a bound <%s> that a CSS animation "
+                    "fades to opacity 0 and leaves there — remove the fade, or "
+                    "its forwards/both fill"
+                    % (name, line_of(source, at), attrs["data-name"],
+                       mark.group("tag").lower())
                 )
         whisker_lo, whisker_hi = whisker_lines[0], whisker_hi_lines[0]
         medians = []
@@ -2267,7 +2586,7 @@ def check_source(path: Path, raw: str) -> list:
     source = blank_comments(raw)
     findings: list = []
     name = path.name
-    items = parse_series(source, findings, name)
+    items = parse_series(source, findings, name, raw)
     names_ok = True
     check_names(items, findings, name)
     check_structure(source, items, findings, name)

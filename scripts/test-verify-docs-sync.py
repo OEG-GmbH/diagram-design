@@ -382,6 +382,20 @@ def check_title_font_link(verify) -> None:
     print("OK title links: every template loads the Noto Serif its stack names")
 
 
+def check_template_eyebrows(verify) -> None:
+    with font_fixture() as root:
+        if errors := run_checks(root, verify.check_template_eyebrows):
+            raise AssertionError(f"shipped template eyebrows failed: {errors}")
+        for name in ("template.html", "template-dark.html"):
+            path = root / "skills/diagram-design/assets" / name
+            original = mutate(path, "[Type] · [Context]", "[Type] · Diagram Design")
+            errors = run_checks(root, verify.check_template_eyebrows)
+            expected = f"assets/{name} eyebrow carries the product name: [Type] · Diagram Design"
+            if errors != [expected]:
+                raise AssertionError(f"product name in {name} was not reported: {errors}")
+            path.write_bytes(original)
+
+
 def check_font_link_copies(verify) -> None:
     """A css2 link outside the required surfaces is still held to parity.
 
@@ -888,7 +902,7 @@ def check_architecture_delta_discovery(verify) -> None:
     description = verify.frontmatter_description(shipped)
     if "architecture delta" not in description.casefold():
         raise AssertionError("the shipped skill lacks Architecture delta discovery")
-    if "Architecture delta" not in verify.selection_table_types(shipped):
+    if "Architecture delta" not in verify.selection_table_types(verify.VISUAL_GUIDE.read_text(encoding="utf-8")):
         raise AssertionError("Architecture delta must be a canonical selection-table row")
     with tempfile.TemporaryDirectory(prefix="verify-docs-sync-delta-") as temporary:
         skill = Path(temporary) / "SKILL.md"
@@ -1090,6 +1104,28 @@ def main() -> int:
             if errors != [expected]:
                 raise AssertionError(f"oversized description was not rejected: {errors}")
 
+    guide = "| `ink` | Primary text | `#2d3142` | `#f5f5f5` |\n"
+    sample = "\n## Step 4\n\n```diff\n{}\n```\n\n## Step 5\n"
+    old = "-| `ink` | Primary text | `#2d3142` | `#f5f5f5` |"
+    new = "+| `ink` | Primary text | `#111111` | `#efeee7` |"
+    for label, diff, expected in (
+        ("current sample diff", f"{old}\n{new}", None),
+        ("stale removed row", f"{old.replace('2d3142', '0b0d0b')}\n{new}", "does not have"),
+        ("old three-column row", f"-| `ink` | `#2d3142` | `#f5f5f5` |\n{new}", "does not have"),
+        ("added row without Purpose", f"{old}\n+| `ink` | `#111111` | `#efeee7` |", "same Role"),
+        ("added row without a color cell", f"{old}\n+| `ink` | Primary text | `#111111` |", "same Role"),
+        ("added row with an empty color cell", f"{old}\n+| `ink` | Primary text | `#111111` | |", "same Role"),
+        ("extra cell hiding an empty color", f"{old}\n+| `ink` | Primary text | | `#efeee7` | extra |", "same Role"),
+        ("extra filled cell", f"{old}\n{new} extra |", "same Role"),
+        ("extra empty cell", f"{old}\n{new} |", "same Role"),
+        ("missing added row", old, "same Role"),
+        ("missing diff", "", "no sample diff"),
+    ):
+        diff_errors: list[str] = []
+        verify.check_onboarding_diff_example(diff_errors, sample.format(diff), guide)
+        if bool(diff_errors) != bool(expected) or (expected and not any(expected in e for e in diff_errors)):
+            raise AssertionError(f"{label}: unexpected result {diff_errors}")
+
     errors: list[str] = []
     verify.check_onboarding_trust_boundary(
         errors,
@@ -1174,6 +1210,16 @@ def main() -> int:
         )
 
     skill_md = (ROOT / "skills/diagram-design/SKILL.md").read_text(encoding="utf-8")
+    locations = skill_md.partition("**Two script locations.**")[2].split("\n---", 1)[0]
+    installed, _, checkout = locations.partition("per-type `verify-*`")
+    for helper in ("verify_geometry.py", "verify_problem_investigation.py"):
+        if f"`{helper}`" not in installed or "installed skill" not in installed:
+            raise AssertionError(f"SKILL.md must list {helper} with the installed helpers")
+    if "`test-verify-*`" not in checkout or "repository checkout" not in checkout:
+        raise AssertionError(
+            "SKILL.md must distinguish per-type checks from bundled verifiers"
+        )
+
     onboarding_md = (
         ROOT / "skills/diagram-design/references/onboarding.md"
     ).read_text(encoding="utf-8")
@@ -2042,7 +2088,7 @@ diagram-design/
             if len(errors) != 1 or relative.as_posix() not in errors[0]:
                 raise AssertionError(f"a stale count in {relative} was not reported: {errors}")
             surface.write_text("See the shipped visual types.\n", encoding="utf-8")
-        skill_surface = root / "skills/diagram-design/SKILL.md"
+        skill_surface = references / "visual-type-guide.md"
         skill_surface.write_text("See §3 visual-type guide.\n", encoding="utf-8")
         errors = []
         verify.check_type_counts(errors, root)
@@ -2056,7 +2102,7 @@ diagram-design/
         skill_surface.write_text("### Visual-type guide (4)\n", encoding="utf-8")
         errors = []
         verify.check_type_counts(errors, root)
-        if len(errors) != 1 or "SKILL.md" not in errors[0]:
+        if len(errors) != 1 or "visual-type-guide.md" not in errors[0]:
             raise AssertionError(f"a stale guide heading count was not reported: {errors}")
         skill_surface.write_text("See the shipped visual types.\n", encoding="utf-8")
         for path in references.glob("type-shipped-*.md"):
@@ -2434,6 +2480,7 @@ diagram-design/
     check_font_link_copies(verify)
     check_title_stack_order(verify)
     check_title_font_link(verify)
+    check_template_eyebrows(verify)
     check_style_guide_anchors(verify)
     check_heading_syntax(verify)
     check_size_preset_surfaces(verify)

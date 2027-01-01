@@ -61,11 +61,13 @@ from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 SKILL = ROOT / "skills/diagram-design/SKILL.md"
+VISUAL_GUIDE = SKILL.parent / "references/visual-type-guide.md"
 GALLERY = ROOT / "skills/diagram-design/assets/index.html"
 ASSET_DIR = ROOT / "skills/diagram-design/assets"
 README = ROOT / "README.md"
 HIGH_LEVEL_REFERENCE = ROOT / "skills/diagram-design/references/type-high-level.md"
 ONBOARDING_REFERENCE = ROOT / "skills/diagram-design/references/onboarding.md"
+STYLE_GUIDE_REFERENCE = ROOT / "skills/diagram-design/references/style-guide.md"
 LINE_DARK_EXAMPLE = ROOT / "skills/diagram-design/assets/example-line-dark.html"
 LOOP_REFERENCE = ROOT / "skills/diagram-design/references/type-loop.md"
 LOOP_EXAMPLE_GLOB = "example-loop*.html"
@@ -208,6 +210,32 @@ def check_onboarding_user_verification(errors: list[str], markdown: str) -> None
         )
 
 
+def check_onboarding_diff_example(
+    errors: list[str], markdown: str, style_guide: str
+) -> None:
+    """Step 4's sample diff must start from the rows style-guide.md ships (#634)."""
+    step = markdown.split("\n## Step 4", 1)[-1].split("\n## ", 1)[0]
+    block = re.search(r"^```diff\n(.*?)^```", step, re.DOTALL | re.MULTILINE)
+    lines = block.group(1).splitlines() if block else []
+    removed = [line[1:] for line in lines if line.startswith("-|")]
+    added = [line[1:] for line in lines if line.startswith("+|")]
+
+    def shape(rows: list[str]) -> list[tuple[list[str], list[bool]]]:
+        """Role and Purpose, which onboarding never changes, and which cells are filled."""
+        cells = [[cell.strip() for cell in row.strip().strip("|").split("|")] for row in rows]
+        return [(row[:2], list(map(bool, row))) for row in cells]
+
+    if not removed:
+        errors.append("onboarding.md Step 4 has no sample diff of style-guide.md rows")
+        return
+    shipped = set(style_guide.splitlines())
+    for row in removed:
+        if row not in shipped:
+            errors.append(f"onboarding.md Step 4 removes a row style-guide.md does not have: {row}")
+    if shape(added) != shape(removed):
+        errors.append("onboarding.md Step 4 must replace each removed row with the same Role, Purpose and filled cells")
+
+
 def check_unattended_style_gate(
     errors: list[str], skill_markdown: str, onboarding_markdown: str
 ) -> None:
@@ -321,10 +349,9 @@ def frontmatter_description(markdown: str) -> str:
 
 def selection_table_types(markdown: str) -> list[str]:
     start = markdown.find("### Visual-type guide")
-    end = markdown.find("Rules of thumb", start)
-    if start < 0 or end < 0:
+    if start < 0:
         return []
-    names = re.findall(r"^\|[^|]*\|\s*\*\*([^*]+)\*\*\s*\|", markdown[start:end], re.MULTILINE)
+    names = re.findall(r"^\|[^|]*\|\s*\*\*([^*]+)\*\*\s*\|", markdown[start:], re.MULTILINE)
     return [name.strip() for name in names]
 
 
@@ -344,7 +371,7 @@ def check_description(errors: list[str]) -> None:
     if not description:
         errors.append("SKILL.md frontmatter description is missing")
         return
-    types = selection_table_types(markdown)
+    types = selection_table_types(VISUAL_GUIDE.read_text(encoding="utf-8"))
     if len(types) != VISUAL_TYPE_COUNT:
         errors.append(
             f"expected {VISUAL_TYPE_COUNT} visual types in the selection table; found {len(types)}"
@@ -841,6 +868,7 @@ COUNT_SURFACES = (
     Path("README.md"),
     Path("CONTRIBUTING.md"),
     Path("skills/diagram-design/SKILL.md"),
+    Path("skills/diagram-design/references/visual-type-guide.md"),
     Path("skills/diagram-design/references/onboarding.md"),
     Path("skills/diagram-design/references/semantic-patterns.md"),
 )
@@ -1459,6 +1487,9 @@ def check_type_ramp_surfaces(errors: list[str], root: Path) -> None:
 # not stand in for it. The checks above follow the content there, and this
 # keeps agents following too.
 SPLIT_ROUTES = (
+    ("## 3.", "references/visual-type-guide.md"),
+    ("## 4.", "references/drawing-checklist.md"),
+    ("## 9.", "references/drawing-checklist.md"),
     ("## 5.", "references/style-guide.md#node-type--treatment"),
     ("## 5.", "references/style-guide.md#typography"),
     ("## 6.", "references/primitives-core.md"),
@@ -1467,6 +1498,7 @@ SPLIT_ROUTES = (
     ("## 7.", "references/layout-budget.md#complexity-budget-per-diagram"),
     ("## 8.", "references/layout-budget.md#summary-card-pattern"),
     ("## 12.", "references/primitives-core.md#accessible-svg-contract"),
+    ("## 13.", "references/reporting.md"),
 )
 LINK_TARGET = re.compile(r"\]\(([^)\s]+)")
 
@@ -1628,7 +1660,7 @@ def check_manifest_descriptions(errors: list[str], root: Path) -> None:
     description = normalized(frontmatter_description(markdown))
     if not description:
         return
-    types = selection_table_types(markdown)
+    types = selection_table_types(VISUAL_GUIDE.read_text(encoding="utf-8"))
     for relative, keys in MANIFEST_DESCRIPTIONS:
         path = root / relative
         if not path.exists():
@@ -1848,6 +1880,21 @@ def check_title_fallback_order(errors: list[str], root: Path) -> None:
             )
 
 
+TEMPLATE_EYEBROW = re.compile(r'<p class="(?:header-)?eyebrow">([^<]*)</p>')
+
+
+def check_template_eyebrows(errors: list[str], root: Path) -> None:
+    """A template must not put this skill's own name in a user's diagram (#634).
+
+    Agents fill the slots they see. The product name is not a slot, so it
+    survived into client deliverables.
+    """
+    for path in sorted((root / SKILL_PACKAGE / "assets").glob("template*.html")):
+        for eyebrow in TEMPLATE_EYEBROW.findall(path.read_text(encoding="utf-8")):
+            if "diagram design" in eyebrow.lower():
+                errors.append(f"assets/{path.name} eyebrow carries the product name: {eyebrow}")
+
+
 EXPORT_DEFAULTS = re.compile(r"^## Defaults\n(.*?)(?=^## |\Z)", re.MULTILINE | re.DOTALL)
 PRODUCE_BOTH = re.compile(r"produce\s+\**both\b", re.IGNORECASE)
 
@@ -1938,6 +1985,11 @@ def main() -> int:
     check_onboarding_user_verification(
         errors, ONBOARDING_REFERENCE.read_text(encoding="utf-8")
     )
+    check_onboarding_diff_example(
+        errors,
+        ONBOARDING_REFERENCE.read_text(encoding="utf-8"),
+        STYLE_GUIDE_REFERENCE.read_text(encoding="utf-8"),
+    )
     check_unattended_style_gate(
         errors,
         SKILL.read_text(encoding="utf-8"),
@@ -1961,6 +2013,7 @@ def main() -> int:
     check_size_preset_surfaces(errors, ROOT)
     check_export_font_parity(errors, ROOT)
     check_title_fallback_order(errors, ROOT)
+    check_template_eyebrows(errors, ROOT)
     check_export_surface_parity(errors, ROOT)
     if errors:
         print("FAIL docs sync")
@@ -1972,10 +2025,11 @@ def main() -> int:
         "reference links and style-guide anchors, asset citations, packaged support "
         "files, routing surfaces, size-preset surfaces, "
         "manifest descriptions, Factory install contract, type-count routing, "
-        "High-Level invariants, onboarding trust boundary, unattended style gate, "
+        "High-Level invariants, onboarding trust boundary, onboarding sample diff, "
+        "unattended style gate, "
         "Line dark-skin contract, "
         "Loop station origin, "
-        "font-link parity, title fallback order, type-ramp contract, registered legacy "
+        "font-link parity, title fallback order, neutral template eyebrows, type-ramp contract, registered legacy "
         "type sizes, split routing, export surface parity"
     )
     return 0
